@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('api', {
 
   getSettings: () => ipcRenderer.invoke('get-settings'),
   saveSettings: (s) => ipcRenderer.invoke('save-settings', s),
+  getCurseForgeApiKeyStatus: () => ipcRenderer.invoke('curseforge-api-key-status'),
+  saveCurseForgeApiKey: (key) => ipcRenderer.invoke('save-curseforge-api-key', key),
 
   openGameFolder: () => ipcRenderer.invoke('open-game-folder'),
   openVersionsFolder: () => ipcRenderer.invoke('open-versions-folder'),
@@ -115,6 +117,7 @@ contextBridge.exposeInMainWorld('api', {
   exportProfile: (id) => ipcRenderer.invoke('export-profile', id),
   importProfile: () => ipcRenderer.invoke('import-profile'),
   importModpackFile: (kind) => ipcRenderer.invoke('import-modpack-file', kind),
+  onModpackImportProgress: (cb) => ipcRenderer.on('modpack-import-progress', (e, d) => cb(d)),
   downloadUpdateBg: (url) => ipcRenderer.invoke('download-update-bg', url),
   installBgUpdate: () => ipcRenderer.invoke('install-bg-update'),
   taskbarProgress: (pct) => ipcRenderer.invoke('taskbar-progress', pct),

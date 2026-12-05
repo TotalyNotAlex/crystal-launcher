@@ -824,27 +824,139 @@ $('btn-import-profile')?.addEventListener('click', async () => {
   } else if (res.error !== 'Cancelled') toast(t('toast.error'), res.error, 'error');
 });
 
-$('btn-import-mrpack')?.addEventListener('click', async () => {
-  const res = await window.api.importModpackFile('mrpack');
-  if (res.success) {
-    profiles = await window.api.getProfiles();
-    activeProfileId = res.profile.id;
-    saveSettings();
-    updateProfiles();
-    toast(t('toast.saved'), `${res.profile.name}${res.downloaded ? ` (${res.downloaded} mods)` : ''}`);
-  } else if (res.error !== 'Cancelled') toast(t('toast.error'), res.error, 'error');
+const modpackImportModal = $('modal-import-progress');
+const setModpackImportProgress = (progress) => {
+  if (!progress || !modpackImportModal) return;
+  const status = $('modpack-import-status');
+  const fill = $('modpack-import-progress-fill');
+  const count = $('modpack-import-progress-count');
+  let percent = 0;
+  if (progress.stage === 'extracting') {
+    status.textContent = t('profiles.import_progress_extracting');
+    percent = 2;
+  } else if (progress.stage === 'instance') {
+    const loader = progress.loaderType === 'vanilla'
+      ? 'Vanilla'
+      : `${loaderNames[progress.loaderType] || progress.loaderType} ${progress.loaderVersion || ''}`.trim();
+    status.textContent = t('profiles.import_progress_instance', {
+      name: progress.name || 'Modpack', version: progress.mcVersion || '', loader,
+    });
+    percent = 4;
+  } else if (progress.stage === 'resolving') {
+    status.textContent = t('profiles.import_progress_resolving');
+    percent = 9;
+  } else if (progress.stage === 'downloading') {
+    const total = Number(progress.total) || 0;
+    const current = Number(progress.current) || 0;
+    const file = progress.fileName ? ` — ${progress.fileName}` : '';
+    status.textContent = total
+      ? t('profiles.import_progress_downloading', { current, total, file })
+      : t('profiles.import_progress_downloading_none') || 'No JAR files need downloading.';
+    percent = total ? 10 + Math.round((current / total) * 78) : 88;
+    if (count) count.textContent = total ? `${current} / ${total}` : '';
+  } else if (progress.stage === 'overrides') {
+    status.textContent = t('profiles.import_progress_overrides');
+    percent = 92;
+  } else if (progress.stage === 'complete') {
+    status.textContent = t('profiles.import_complete');
+    percent = 100;
+  } else if (progress.stage === 'failed') {
+    status.textContent = progress.message || t('toast.error');
+  }
+  if (fill) fill.style.width = `${percent}%`;
+};
+window.api.onModpackImportProgress(setModpackImportProgress);
+
+const closeModpackImportModal = () => modpackImportModal?.classList.remove('active');
+$('modpack-import-close')?.addEventListener('click', closeModpackImportModal);
+$('modpack-import-copy')?.addEventListener('click', async () => {
+  const text = $('modpack-import-manual-list')?.value || '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t('toast.saved'), t('profiles.import_links_copied'));
+  } catch {
+    const input = $('modpack-import-manual-list');
+    input?.focus(); input?.select();
+    document.execCommand('copy');
+    toast(t('toast.saved'), t('profiles.import_links_copied'));
+  }
 });
 
-$('btn-import-multimc')?.addEventListener('click', async () => {
-  const res = await window.api.importModpackFile('multimc');
-  if (res.success) {
-    profiles = await window.api.getProfiles();
-    activeProfileId = res.profile.id;
-    saveSettings();
-    updateProfiles();
-    toast(t('toast.saved'), res.profile.name);
-  } else if (res.error !== 'Cancelled') toast(t('toast.error'), res.error, 'error');
-});
+async function importPack(kind) {
+  const title = $('modpack-import-title');
+  const status = $('modpack-import-status');
+  const fill = $('modpack-import-progress-fill');
+  const count = $('modpack-import-progress-count');
+  const manualSection = $('modpack-import-manual-section');
+  const manualList = $('modpack-import-manual-list');
+  const closeButton = $('modpack-import-close');
+  const copyButton = $('modpack-import-copy');
+  if (title) title.textContent = t('profiles.import_progress_title');
+  if (status) status.textContent = t('profiles.import_select_file');
+  if (fill) fill.style.width = '0%';
+  if (count) count.textContent = '';
+  if (manualSection) manualSection.style.display = 'none';
+  if (manualList) manualList.value = '';
+  if (closeButton) closeButton.style.display = 'none';
+  if (copyButton) copyButton.style.display = 'none';
+  modpackImportModal?.classList.add('active');
+
+  let result;
+  try {
+    result = await window.api.importModpackFile(kind);
+  } catch (error) {
+    closeModpackImportModal();
+    toast(t('toast.error'), error.message || t('toast.error'), 'error');
+    return;
+  }
+  if (!result.success) {
+    closeModpackImportModal();
+    if (result.error !== 'Cancelled') toast(t('toast.error'), result.error || t('toast.error'), 'error');
+    return;
+  }
+
+  profiles = await window.api.getProfiles();
+  activeProfileId = result.profile.id;
+  currentLoader = result.profile.loaderType || 'vanilla';
+  currentVersion = result.profile.mcVersion || currentVersion;
+  $('trigger-loader-text').textContent = loaderNames[currentLoader] || currentLoader;
+  document.querySelectorAll('#menu-loader .dropdown-option').forEach((option) => {
+    option.classList.toggle('selected', option.dataset.value === currentLoader);
+  });
+  populateVersions(currentLoader);
+  currentVersion = result.profile.mcVersion || currentVersion;
+  $('trigger-version-text').textContent = currentVersion;
+  renderVersions('');
+  updateSummary();
+  saveSettings();
+  updateProfiles();
+
+  const manualDownloads = Array.isArray(result.manualDownloads) ? result.manualDownloads : [];
+  if (manualDownloads.length) {
+    if (title) title.textContent = t('profiles.import_partial_title');
+    if (status) status.textContent = t('profiles.import_partial_desc');
+    if (manualSection) manualSection.style.display = 'block';
+    if (manualList) {
+      manualList.value = manualDownloads.map((file) => {
+        const identifiers = [file.projectID && `project ${file.projectID}`, file.fileID && `file ${file.fileID}`].filter(Boolean).join(', ');
+        return `${file.name}${identifiers ? ` (${identifiers})` : ''}\n${file.url || 'Find this file on the modpack site.'}`;
+      }).join('\n\n');
+    }
+    if (closeButton) closeButton.style.display = '';
+    if (copyButton) copyButton.style.display = '';
+    if (fill) fill.style.width = '100%';
+    return;
+  }
+
+  closeModpackImportModal();
+  const downloadedText = Number.isFinite(result.downloaded) && Number.isFinite(result.total)
+    ? ` (${result.downloaded}/${result.total} files)`
+    : '';
+  toast(t('toast.saved'), `${result.profile.name}${downloadedText}`);
+}
+
+$('btn-import-mrpack')?.addEventListener('click', () => importPack('mrpack'));
+$('btn-import-multimc')?.addEventListener('click', () => importPack('multimc'));
 $('btn-cancel-profile').onclick = () => $('modal-create-profile').classList.remove('active');
 $('btn-save-profile').onclick = async () => {
   const name = $('input-profile-name').value.trim() || `${loaderNames[currentLoader]} ${currentVersion}`;
@@ -1333,6 +1445,44 @@ function initSettings() {
     }
     this.disabled = false; this.textContent = t('settings.check_updates');
   };
+
+  const curseForgeKeyInput = $('input-curseforge-api-key');
+  const curseForgeKeyStatus = $('curseforge-api-key-status');
+  const refreshCurseForgeKeyStatus = async () => {
+    const status = await window.api.getCurseForgeApiKeyStatus();
+    if (!curseForgeKeyStatus) return;
+    curseForgeKeyStatus.textContent = status.source === 'environment'
+      ? t('settings.curseforge_api_env')
+      : status.source === 'settings'
+        ? t('settings.curseforge_api_saved')
+        : t('settings.curseforge_api_none');
+  };
+  refreshCurseForgeKeyStatus().catch(() => {});
+  $('btn-save-curseforge-api-key')?.addEventListener('click', async () => {
+    const key = curseForgeKeyInput?.value.trim() || '';
+    if (!key) {
+      toast(t('toast.error'), t('settings.curseforge_api_empty') || 'Enter an API key first.', 'error');
+      return;
+    }
+    const result = await window.api.saveCurseForgeApiKey(key);
+    if (!result.success) {
+      toast(t('toast.error'), result.error || t('toast.error'), 'error');
+      return;
+    }
+    curseForgeKeyInput.value = '';
+    await refreshCurseForgeKeyStatus();
+    toast(t('toast.saved'), t('settings.curseforge_api_saved_toast'));
+  });
+  $('btn-clear-curseforge-api-key')?.addEventListener('click', async () => {
+    const result = await window.api.saveCurseForgeApiKey('');
+    if (!result.success) {
+      toast(t('toast.error'), result.error || t('toast.error'), 'error');
+      return;
+    }
+    if (curseForgeKeyInput) curseForgeKeyInput.value = '';
+    await refreshCurseForgeKeyStatus();
+    toast(t('toast.saved'), t('settings.curseforge_api_cleared_toast'));
+  });
 
   $('java-install-btn')?.addEventListener('click', async function () {
     this.disabled = true; this.textContent = t('play.launching');

@@ -112,10 +112,10 @@ class LaunchService {
     } catch { return await this.getLatestFabricLoader(); }
   }
 
-  async ensureFabricVersionManifest(mcVersion, loaderVersion) {
+  async ensureFabricVersionManifest(mcVersion, loaderVersion, gameRoot = this.gameDir) {
     if (!loaderVersion) loaderVersion = await this.getLatestFabricLoaderForMc(mcVersion);
     const customVersionName = `fabric-loader-${loaderVersion}-${mcVersion}`;
-    const versionDir = path.join(this.gameDir, 'versions', customVersionName);
+    const versionDir = path.join(gameRoot, 'versions', customVersionName);
     const versionJsonPath = path.join(versionDir, `${customVersionName}.json`);
 
     if (!fs.existsSync(versionJsonPath)) {
@@ -146,14 +146,14 @@ class LaunchService {
     }
   }
 
-  async ensureQuiltVersion(mcVersion, loaderVersion, allowLoaderRetry = true) {
+  async ensureQuiltVersion(mcVersion, loaderVersion, allowLoaderRetry = true, gameRoot = this.gameDir) {
     if (!loaderVersion) loaderVersion = await this.getLatestQuiltLoaderForMc(mcVersion);
     if (!loaderVersion) {
       console.warn(`No Quilt loader available for Minecraft ${mcVersion}.`);
       return null;
     }
     const customVersionName = `quilt-loader-${loaderVersion}-${mcVersion}`;
-    const versionDir = path.join(this.gameDir, 'versions', customVersionName);
+    const versionDir = path.join(gameRoot, 'versions', customVersionName);
     const versionJsonPath = path.join(versionDir, `${customVersionName}.json`);
 
     if (!fs.existsSync(versionJsonPath)) {
@@ -173,7 +173,7 @@ class LaunchService {
         if (allowLoaderRetry) {
           const fallback = await this.getLatestQuiltLoaderForMc(mcVersion);
           if (fallback && fallback !== loaderVersion) {
-            return this.ensureQuiltVersion(mcVersion, fallback, false);
+            return this.ensureQuiltVersion(mcVersion, fallback, false, gameRoot);
           }
         }
         return null;
@@ -215,11 +215,14 @@ class LaunchService {
     return this.gameDir;
   }
 
-  async ensureForgeVersion(mcVersion) {
+  async ensureForgeVersion(mcVersion, requestedBuild = '', gameRoot = this.gameDir) {
     try {
-      const forgeData = await versionService.getForgeVersions();
-      const promoInfo = forgeData.forgeMap[mcVersion];
-      let buildNumber = promoInfo ? (promoInfo.recommended || promoInfo.latest) : null;
+      let buildNumber = requestedBuild;
+      if (!buildNumber) {
+        const forgeData = await versionService.getForgeVersions();
+        const promoInfo = forgeData.forgeMap[mcVersion];
+        buildNumber = promoInfo ? (promoInfo.recommended || promoInfo.latest) : null;
+      }
 
       if (!buildNumber) {
         const defaults = {
@@ -230,7 +233,7 @@ class LaunchService {
       }
 
       const versionName = `forge-${mcVersion}-${buildNumber}`;
-      const versionDir = path.join(this.gameDir, 'versions', versionName);
+      const versionDir = path.join(gameRoot, 'versions', versionName);
       const versionJsonPath = path.join(versionDir, `${versionName}.json`);
 
       if (!fs.existsSync(versionJsonPath)) {
@@ -247,7 +250,7 @@ class LaunchService {
           return { name: versionName, json: versionJsonPath };
         } catch {
           const installerUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${mcVersion}-${buildNumber}/forge-${mcVersion}-${buildNumber}-installer.jar`;
-          const installerPath = path.join(this.gameDir, `${versionName}-installer.jar`);
+          const installerPath = path.join(gameRoot, `${versionName}-installer.jar`);
           if (!fs.existsSync(installerPath)) {
             const res = await axios.get(installerUrl, { responseType: 'arraybuffer', timeout: 30000 });
             fs.writeFileSync(installerPath, res.data);
@@ -281,19 +284,19 @@ class LaunchService {
   // artifacts such as "binarypatcher:2.1.2:fatjar" and then looks for
   // "binarypatcher-2.1.2-fatjar.jar.jar". Running the official installer once
   // avoids that path entirely and produces a normal version JSON.
-  async installNeoForgeWithInstaller(mcVersion, buildNumber, javaPath, onStatus) {
+  async installNeoForgeWithInstaller(mcVersion, buildNumber, javaPath, onStatus, gameRoot = this.gameDir) {
     // The official installer names the version after the build only
     // ("neoforge-21.1.265"); the launcher's own naming is the fallback.
     const candidates = [
       `neoforge-${buildNumber}`,
       `neoforge-${mcVersion}-${buildNumber}`,
     ];
-    const jsonFor = (name) => path.join(this.gameDir, 'versions', name, `${name}.json`);
+    const jsonFor = (name) => path.join(gameRoot, 'versions', name, `${name}.json`);
     const existing = candidates.find((name) => fs.existsSync(jsonFor(name)));
     if (existing) return { name: existing, json: jsonFor(existing) };
 
     const versionName = candidates[0];
-    const installerPath = path.join(this.gameDir, `neoforge-${mcVersion}-${buildNumber}-installer.jar`);
+    const installerPath = path.join(gameRoot, `neoforge-${mcVersion}-${buildNumber}-installer.jar`);
     if (!fs.existsSync(installerPath)) {
       const installerUrl = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${buildNumber}/neoforge-${buildNumber}-installer.jar`;
       const res = await axios.get(installerUrl, { responseType: 'arraybuffer', timeout: 120000 });
@@ -301,7 +304,7 @@ class LaunchService {
     }
 
     // The installer refuses to run without a launcher profile in the target.
-    const profilesFile = path.join(this.gameDir, 'launcher_profiles.json');
+    const profilesFile = path.join(gameRoot, 'launcher_profiles.json');
     if (!fs.existsSync(profilesFile)) {
       fs.writeFileSync(profilesFile, JSON.stringify({
         profiles: {},
@@ -314,9 +317,9 @@ class LaunchService {
 
     if (onStatus) onStatus(`Installing NeoForge ${buildNumber}...`);
     await new Promise((resolve, reject) => {
-      const proc = spawn(javaPath, ['-jar', installerPath, '--installClient', this.gameDir], {
+      const proc = spawn(javaPath, ['-jar', installerPath, '--installClient', gameRoot], {
         windowsHide: true,
-        cwd: this.gameDir,
+        cwd: gameRoot,
       });
       let output = '';
       const timer = setTimeout(() => {
@@ -343,17 +346,20 @@ class LaunchService {
     return { name: installed, json: jsonFor(installed) };
   }
 
-  async ensureNeoForgeVersion(mcVersion, javaPath, onStatus) {
+  async ensureNeoForgeVersion(mcVersion, javaPath, onStatus, requestedBuild = '', gameRoot = this.gameDir) {
     try {
-      const neoforgeData = await versionService.getNeoForgeVersions();
-      const buildNumber = neoforgeData.neoforgeMap[mcVersion];
+      let buildNumber = requestedBuild;
+      if (!buildNumber) {
+        const neoforgeData = await versionService.getNeoForgeVersions();
+        buildNumber = neoforgeData.neoforgeMap[mcVersion];
+      }
       if (!buildNumber) return null;
 
       // Preferred path: install with the official installer so the resulting
       // version JSON can be launched directly.
       if (javaPath) {
         try {
-          return await this.installNeoForgeWithInstaller(mcVersion, buildNumber, javaPath, onStatus);
+          return await this.installNeoForgeWithInstaller(mcVersion, buildNumber, javaPath, onStatus, gameRoot);
         } catch (installErr) {
           console.warn('NeoForge installer failed, falling back to ForgeWrapper:', installErr.message);
         }
@@ -361,7 +367,8 @@ class LaunchService {
 
       // Fallback: let minecraft-launcher-core run the installer through
       // ForgeWrapper (works for builds without classifier artifacts).
-      const installerPath = path.join(this.gameDir, `${versionName}-installer.jar`);
+      const versionName = `neoforge-${buildNumber}`;
+      const installerPath = path.join(gameRoot, `${versionName}-installer.jar`);
       if (!fs.existsSync(installerPath)) {
         const installerUrl = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${buildNumber}/neoforge-${buildNumber}-installer.jar`;
         const res = await axios.get(installerUrl, { responseType: 'arraybuffer', timeout: 60000 });
@@ -421,7 +428,11 @@ class LaunchService {
         const gameModsDir = path.join(gameRoot, 'mods');
         try {
           if (!fs.existsSync(gameModsDir)) fs.mkdirSync(gameModsDir, { recursive: true });
-          for (const file of fs.readdirSync(gameModsDir)) fs.unlinkSync(path.join(gameModsDir, file));
+          for (const file of fs.readdirSync(gameModsDir)) {
+            if (/\.jar(?:\.disabled)?$/i.test(file)) {
+              fs.rmSync(path.join(gameModsDir, file), { force: true });
+            }
+          }
           for (const mod of profileService.listMods(profile.id)) {
             if (mod.enabled) {
               fs.copyFileSync(path.join(profileModsDir, mod.fileName), path.join(gameModsDir, mod.name));
@@ -460,30 +471,27 @@ class LaunchService {
 
         if (loaderType === 'fabric') {
           if (onStatus) onStatus(`Fetching Fabric for ${mcVersion}...`);
-          const fabric = await this.ensureFabricVersionManifest(mcVersion, profile.loaderVersion);
+          const fabric = await this.ensureFabricVersionManifest(mcVersion, profile.loaderVersion, gameRoot);
           opts.version.custom = fabric.name;
           this.installOverlayMod(mcVersion, gameRoot);
         } else if (loaderType === 'quilt') {
           if (onStatus) onStatus(`Fetching Quilt for ${mcVersion}...`);
-          const quilt = await this.ensureQuiltVersion(mcVersion, profile.loaderVersion);
-          if (quilt) {
-            opts.version.custom = quilt.name;
-            this.installOverlayMod(mcVersion, gameRoot);
-          }
+          const quilt = await this.ensureQuiltVersion(mcVersion, profile.loaderVersion, !profile.loaderVersion, gameRoot);
+          if (!quilt) throw new Error(`Could not prepare Quilt ${profile.loaderVersion || ''} for Minecraft ${mcVersion}`);
+          opts.version.custom = quilt.name;
+          this.installOverlayMod(mcVersion, gameRoot);
         } else if (loaderType === 'forge') {
           if (onStatus) onStatus(`Preparing Forge for ${mcVersion}...`);
-          const forge = await this.ensureForgeVersion(mcVersion);
-          if (forge) {
-            if (forge.json) opts.version.custom = forge.name;
-            if (forge.installer) opts.forge = forge.installer;
-          }
+          const forge = await this.ensureForgeVersion(mcVersion, profile.loaderVersion, gameRoot);
+          if (!forge) throw new Error(`Could not prepare Forge ${profile.loaderVersion || ''} for Minecraft ${mcVersion}`);
+          if (forge.json) opts.version.custom = forge.name;
+          if (forge.installer) opts.forge = forge.installer;
         } else if (loaderType === 'neoforge') {
           if (onStatus) onStatus(`Preparing NeoForge for ${mcVersion}...`);
-          const neoforge = await this.ensureNeoForgeVersion(mcVersion, javaPath, onStatus);
-          if (neoforge) {
-            if (neoforge.json) opts.version.custom = neoforge.name;
-            if (neoforge.installer) opts.forge = neoforge.installer;
-          }
+          const neoforge = await this.ensureNeoForgeVersion(mcVersion, javaPath, onStatus, profile.loaderVersion, gameRoot);
+          if (!neoforge) throw new Error(`Could not prepare NeoForge ${profile.loaderVersion || ''} for Minecraft ${mcVersion}`);
+          if (neoforge.json) opts.version.custom = neoforge.name;
+          if (neoforge.installer) opts.forge = neoforge.installer;
         }
 
         // NeoForge/Forge cannot start without the JVM flags from their version

@@ -1,7 +1,9 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, nativeImage, protocol, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, nativeImage, protocol, screen, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
+const { createWriteStream } = require('fs');
+const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const axios = require('axios');
 const { spawn } = require('child_process');
@@ -407,6 +409,29 @@ ipcMain.handle('install-java', async (e) => {
 
 ipcMain.handle('get-settings', async () => getSavedSettings());
 ipcMain.handle('save-settings', async (e, s) => saveSettingsToStore(s));
+ipcMain.handle('curseforge-api-key-status', async () => {
+  const environmentKey = String(process.env.CURSEFORGE_API_KEY || '').trim();
+  const savedKey = Boolean(getCurseForgeApiKey());
+  return {
+    configured: Boolean(environmentKey || savedKey),
+    source: environmentKey ? 'environment' : savedKey ? 'settings' : 'none',
+  };
+});
+ipcMain.handle('save-curseforge-api-key', async (e, keyValue) => {
+  const key = String(keyValue || '').trim();
+  if (key.length > 512) return { success: false, error: 'API key is too long.' };
+  if (key && !safeStorage.isEncryptionAvailable()) {
+    return { success: false, error: 'Secure key storage is unavailable. Set CURSEFORGE_API_KEY in the environment instead.' };
+  }
+  const settings = getSavedSettings();
+  try {
+    settings.curseforgeApiKeyEncrypted = key ? safeStorage.encryptString(key).toString('base64') : '';
+    saveSettingsToStore(settings);
+    return { success: true, source: process.env.CURSEFORGE_API_KEY ? 'environment' : key ? 'settings' : 'none' };
+  } catch {
+    return { success: false, error: 'Could not save the key securely.' };
+  }
+});
 ipcMain.handle('open-game-folder', async () => { const f = path.join(baseDataDir, 'game'); if (!fs.existsSync(f)) fs.mkdirSync(f, { recursive: true }); shell.openPath(f); return f; });
 ipcMain.handle('open-saves-folder', async () => { const f = path.join(baseDataDir, 'game', 'saves'); if (!fs.existsSync(f)) fs.mkdirSync(f, { recursive: true }); shell.openPath(f); return f; });
 ipcMain.handle('list-worlds', async () => {
@@ -1547,8 +1572,278 @@ ipcMain.handle('import-profile', async () => {
   } catch (err) { return { success: false, error: err.message }; }
 });
 
+function sendModpackImportProgress(sender, stage, details = {}) {
+  if (!sender || sender.isDestroyed?.()) return;
+  sender.send('modpack-import-progress', { stage, ...details });
+}
+
+function getCurseForgeApiKey() {
+  const envKey = String(process.env.CURSEFORGE_API_KEY || '').trim();
+  if (envKey) return envKey;
+  const encrypted = getSavedSettings().curseforgeApiKeyEncrypted;
+  if (!encrypted || !safeStorage.isEncryptionAvailable()) return '';
+  try { return safeStorage.decryptString(Buffer.from(encrypted, 'base64')).trim(); }
+  catch { return ''; }
+}
+
+function safeResolveInside(rootDir, relativePath) {
+  if (typeof relativePath !== 'string' || !relativePath.trim() || path.isAbsolute(relativePath)) return null;
+  const root = path.resolve(rootDir);
+  const target = path.resolve(root, relativePath);
+  const relative = path.relative(root, target);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  return target;
+}
+
+function getUniqueFilePath(directory, fileName, suffix) {
+  const safeName = path.basename(String(fileName || 'file').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_'));
+  const parsed = path.parse(safeName);
+  let candidate = path.join(directory, safeName);
+  if (fs.existsSync(candidate)) candidate = path.join(directory, `${parsed.name}-${suffix}${parsed.ext}`);
+  let index = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(directory, `${parsed.name}-${suffix}-${index++}${parsed.ext}`);
+  }
+  return candidate;
+}
+
+async function downloadModpackFile(url, destination, expectedSize = 0) {
+  const tempPath = `${destination}.${process.pid}.${Date.now()}.tmp`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await axios.get(url, {
+        responseType: 'stream',
+        timeout: 120000,
+        maxRedirects: 5,
+        headers: { 'User-Agent': 'CrystalLauncher/1.0' },
+      });
+      await pipeline(response.data, createWriteStream(tempPath));
+      const actualSize = fs.statSync(tempPath).size;
+      if (expectedSize > 0 && actualSize !== expectedSize) {
+        throw new Error(`Downloaded file size mismatch (expected ${expectedSize}, got ${actualSize})`);
+      }
+      fs.renameSync(tempPath, destination);
+      return actualSize;
+    } catch (error) {
+      try { fs.rmSync(tempPath, { force: true }); } catch {}
+      const status = error.response?.status;
+      if (![429, 500, 502, 503, 504].includes(status) || attempt === 2) throw error;
+      const retryAfter = Number(error.response?.headers?.['retry-after']);
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 15000)
+        : 500 * (2 ** attempt);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw new Error('Download retry limit exceeded.');
+}
+
+function copyOverridesTree(source, destination, profileModsDir) {
+  const copiedMods = new Set();
+  const visit = (currentSource, relativeDirectory = '') => {
+    for (const entry of fs.readdirSync(currentSource, { withFileTypes: true })) {
+      const sourcePath = path.join(currentSource, entry.name);
+      const relativePath = relativeDirectory ? path.join(relativeDirectory, entry.name) : entry.name;
+      const destinationPath = safeResolveInside(destination, relativePath);
+      if (!destinationPath) continue;
+
+      const stat = fs.lstatSync(sourcePath);
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        fs.mkdirSync(destinationPath, { recursive: true });
+        visit(sourcePath, relativePath);
+      } else if (stat.isFile()) {
+        fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+        fs.copyFileSync(sourcePath, destinationPath);
+
+        const firstPart = relativePath.split(/[\\/]/)[0].toLowerCase();
+        if (firstPart === 'mods' && path.extname(entry.name).toLowerCase() === '.jar') {
+          const modPath = path.join(profileModsDir, path.basename(entry.name));
+          if (!fs.existsSync(modPath)) {
+            fs.copyFileSync(sourcePath, modPath);
+            copiedMods.add(modPath);
+          }
+        }
+      }
+    }
+  };
+
+  if (fs.existsSync(source) && fs.statSync(source).isDirectory()) visit(source);
+  return copiedMods.size;
+}
+
+async function downloadModrinthPackFiles(files, gameRoot, modsDirectory, sender) {
+  const jobs = (files || []).filter((file) => file && file.env?.client !== 'unsupported');
+  let nextIndex = 0;
+  let completed = 0;
+  let downloaded = 0;
+  const manualDownloads = [];
+  sendModpackImportProgress(sender, 'resolving', { total: jobs.length });
+  sendModpackImportProgress(sender, 'downloading', { current: 0, total: jobs.length });
+
+  const worker = async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= jobs.length) return;
+      const file = jobs[index];
+      const relativePath = String(file.path || '').replace(/\\/g, '/');
+      const destinationPath = safeResolveInside(gameRoot, relativePath);
+      const url = Array.isArray(file.downloads) ? file.downloads[0] : '';
+      let success = false;
+      if (destinationPath && url) {
+        const isModJar = relativePath.split('/')[0].toLowerCase() === 'mods'
+          && path.extname(relativePath).toLowerCase() === '.jar';
+        const destination = isModJar
+          ? getUniqueFilePath(modsDirectory, path.basename(relativePath), `modrinth-${index + 1}`)
+          : destinationPath;
+        try {
+          fs.mkdirSync(path.dirname(destination), { recursive: true });
+          await downloadModpackFile(url, destination);
+          downloaded++;
+          success = true;
+        } catch (error) {
+          try { fs.rmSync(destination, { force: true }); } catch {}
+          console.warn(`Modrinth pack file ${relativePath} download failed:`, error.message);
+        }
+      }
+      if (!success) manualDownloads.push({ name: relativePath || 'Unspecified file', url: url || '' });
+      completed++;
+      sendModpackImportProgress(sender, 'downloading', { current: completed, total: jobs.length, fileName: path.basename(relativePath) });
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, () => worker()));
+  return { downloaded, total: jobs.length, manualDownloads };
+}
+
+function getCurseForgeCdnUrl(fileId, fileName) {
+  const id = String(fileId);
+  if (!/^\d{5,}$/.test(id) || !fileName) return '';
+  const firstPart = id.slice(0, 4);
+  const secondPart = String(parseInt(id.slice(4), 10));
+  if (!secondPart || secondPart === 'NaN') return '';
+  return `https://edge.forgecdn.net/files/${firstPart}/${secondPart}/${encodeURIComponent(path.basename(fileName))}`;
+}
+
+async function resolveCurseForgeFiles(fileIds, apiKey) {
+  const resolved = new Map();
+  const uniqueIds = [...new Set(fileIds.map((id) => Number(id)).filter(Number.isSafeInteger))];
+  for (let offset = 0; offset < uniqueIds.length; offset += 50) {
+    const batch = uniqueIds.slice(offset, offset + 50);
+    let response;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        response = await axios.post('https://api.curseforge.com/v1/mods/files', { fileIds: batch }, {
+          timeout: 20000,
+          headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        });
+        break;
+      } catch (error) {
+        const status = error.response?.status;
+        if (![429, 500, 502, 503, 504].includes(status) || attempt === 2) throw error;
+        const retryAfter = Number(error.response?.headers?.['retry-after']);
+        const delay = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 15000)
+          : 500 * (2 ** attempt);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    for (const file of response.data?.data || []) resolved.set(Number(file.id), file);
+  }
+  return resolved;
+}
+
+async function downloadCurseForgeMods(manifestFiles, modsDirectory, sender) {
+  const entries = manifestFiles.filter((entry) => entry && entry.fileID !== undefined);
+  const fileIds = entries.map((entry) => entry.fileID);
+  sendModpackImportProgress(sender, 'resolving', { total: fileIds.length });
+
+  let metadata = new Map();
+  if (fileIds.length) {
+    const apiKey = getCurseForgeApiKey();
+    if (!apiKey) {
+      throw new Error('CurseForge needs an API key to resolve filenames. Add one in Settings > CurseForge or set CURSEFORGE_API_KEY.');
+    }
+    try {
+      metadata = await resolveCurseForgeFiles(fileIds, apiKey);
+    } catch (error) {
+      const status = error.response?.status;
+      if (status === 401 || status === 403) {
+        throw new Error('CurseForge rejected the API key. Check Settings > CurseForge or CURSEFORGE_API_KEY.');
+      }
+      throw new Error(`CurseForge could not resolve the mod files${status ? ` (HTTP ${status})` : ''}: ${error.message}`);
+    }
+  }
+
+  const jobs = [];
+  const unresolved = [];
+  for (const entry of entries.filter((file) => file.required !== false)) {
+    const id = Number(entry.fileID);
+    const file = metadata.get(id);
+    if (!file) {
+      unresolved.push({ name: `CurseForge file ${id}`, projectID: entry.projectID, fileID: id, url: '' });
+      continue;
+    }
+    const fileName = path.basename(String(file.fileName || ''));
+    if (!fileName) {
+      unresolved.push({ name: `CurseForge file ${id}`, projectID: entry.projectID, fileID: id, url: '' });
+      continue;
+    }
+    if (!fileName.toLowerCase().endsWith('.jar')) continue;
+    jobs.push({ id, fileName, downloadUrl: file.downloadUrl || '', fileLength: Number(file.fileLength) || 0, projectID: entry.projectID });
+  }
+
+  const total = jobs.length;
+  let nextIndex = 0;
+  let completed = 0;
+  let downloaded = 0;
+  const manualDownloads = [...unresolved];
+  sendModpackImportProgress(sender, 'downloading', { current: 0, total });
+
+  const worker = async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= jobs.length) return;
+      const job = jobs[index];
+      const cdnUrl = getCurseForgeCdnUrl(job.id, job.fileName);
+      const urls = [...new Set([job.downloadUrl, cdnUrl].filter(Boolean))];
+      let success = false;
+      const destination = getUniqueFilePath(modsDirectory, job.fileName, job.id);
+      for (const url of urls) {
+        try {
+          await downloadModpackFile(url, destination, job.fileLength);
+          downloaded++;
+          success = true;
+          break;
+        } catch (error) {
+          try { fs.rmSync(destination, { force: true }); } catch {}
+          console.warn(`CurseForge file ${job.id} download failed:`, error.message);
+        }
+      }
+      if (!success) manualDownloads.push({ name: job.fileName, projectID: job.projectID, fileID: job.id, url: cdnUrl });
+      completed++;
+      sendModpackImportProgress(sender, 'downloading', { current: completed, total, fileName: job.fileName });
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, () => worker()));
+  return { downloaded, total, manualDownloads };
+}
+
+function getCurseForgeLoader(manifest) {
+  const loaders = Array.isArray(manifest.minecraft?.modLoaders) ? manifest.minecraft.modLoaders : [];
+  const candidates = loaders.filter((loader) => loader && typeof loader.id === 'string');
+  const selected = candidates.find((loader) => loader.primary) || candidates[0];
+  if (!selected) return { loaderType: 'vanilla', loaderVersion: '' };
+  const match = selected.id.trim().match(/^(neoforge|forge|fabric|quilt)-(.+)$/i);
+  if (!match) throw new Error(`Unsupported CurseForge mod loader: ${selected.id}`);
+  return { loaderType: match[1].toLowerCase(), loaderVersion: match[2] };
+}
+
 // === Import .mrpack / CurseForge zip / MultiMC ===
 ipcMain.handle('import-modpack-file', async (e, kind) => {
+  let tempDirectory = null;
+  let importedProfile = null;
   try {
     const filters = kind === 'multimc'
       ? [{ name: 'MultiMC/Prism', extensions: ['zip'] }, { name: 'All files', extensions: ['*'] }]
@@ -1560,17 +1855,16 @@ ipcMain.handle('import-modpack-file', async (e, kind) => {
     });
     if (picked.canceled || !picked.filePaths.length) return { success: false, error: 'Cancelled' };
     const filePath = picked.filePaths[0];
-    const tmpDir = path.join(baseDataDir, 'import-pack-tmp');
-    if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.mkdirSync(tmpDir, { recursive: true });
-    execSync(`tar -xf "${filePath}" -C "${tmpDir}"`, { timeout: 120000, windowsHide: true });
+    tempDirectory = fs.mkdtempSync(path.join(baseDataDir, 'import-pack-'));
+    sendModpackImportProgress(e.sender, 'extracting');
+    execFileSync('tar', ['-xf', filePath, '-C', tempDirectory], { timeout: 120000, windowsHide: true });
 
     if (kind === 'multimc') {
-      let instanceRoot = tmpDir;
-      const mmcPath = path.join(tmpDir, 'mmc-pack.json');
+      let instanceRoot = tempDirectory;
+      const mmcPath = path.join(tempDirectory, 'mmc-pack.json');
       if (!fs.existsSync(mmcPath)) {
-        const sub = fs.readdirSync(tmpDir).find((d) => fs.statSync(path.join(tmpDir, d)).isDirectory());
-        if (sub && fs.existsSync(path.join(tmpDir, sub, 'mmc-pack.json'))) instanceRoot = path.join(tmpDir, sub);
+        const sub = fs.readdirSync(tempDirectory).find((d) => fs.statSync(path.join(tempDirectory, d)).isDirectory());
+        if (sub && fs.existsSync(path.join(tempDirectory, sub, 'mmc-pack.json'))) instanceRoot = path.join(tempDirectory, sub);
       }
       const packPath = path.join(instanceRoot, 'mmc-pack.json');
       if (!fs.existsSync(packPath)) throw new Error('Not a MultiMC/Prism instance (mmc-pack.json missing)');
@@ -1594,56 +1888,106 @@ ipcMain.handle('import-modpack-file', async (e, kind) => {
         if (nameMatch) name = nameMatch[1].trim();
         if (ramMatch) ram = Math.round(parseInt(ramMatch[1], 10) / 1024) || 4;
       } catch {}
-      const profile = profileService.saveProfile({ name, mcVersion, loaderType, loaderVersion: '', ram, isolate: true, created: Date.now() });
-      const instGame = path.join(baseDataDir, 'instances', profile.id, 'game');
-      fs.mkdirSync(instGame, { recursive: true });
+      importedProfile = profileService.saveProfile({ name, mcVersion, loaderType, loaderVersion: '', ram, isolate: true, created: Date.now() });
+      const instanceGame = launchService.getGameRoot(importedProfile);
       for (const sub of ['.minecraft', 'minecraft', '']) {
-        const src = sub ? path.join(instanceRoot, sub) : instanceRoot;
-        if (fs.existsSync(path.join(src, 'mods'))) {
-          fs.cpSync(path.join(src, 'mods'), path.join(profileService.getModsFolder(profile.id)), { recursive: true });
+        const source = sub ? path.join(instanceRoot, sub) : instanceRoot;
+        if (fs.existsSync(path.join(source, 'mods'))) {
+          fs.cpSync(path.join(source, 'mods'), path.join(instanceGame, 'mods'), { recursive: true });
+          fs.cpSync(path.join(source, 'mods'), profileService.getModsFolder(importedProfile.id), { recursive: true });
           break;
         }
       }
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      return { success: true, profile };
+      return { success: true, profile: importedProfile };
     }
 
-    // .mrpack
-    const indexPath = path.join(tmpDir, 'modrinth.index.json');
-    if (!fs.existsSync(indexPath)) throw new Error('Not a valid .mrpack (modrinth.index.json missing)');
-    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-    const deps = index.dependencies || {};
-    const mcVersion = deps.minecraft || '1.20.1';
+    const modrinthIndexPath = path.join(tempDirectory, 'modrinth.index.json');
+    const curseForgeManifestPath = path.join(tempDirectory, 'manifest.json');
+    const isModrinth = fs.existsSync(modrinthIndexPath);
+    const isCurseForge = fs.existsSync(curseForgeManifestPath);
+    if (!isModrinth && !isCurseForge) {
+      throw new Error('Ungültiges Modpack: Weder modrinth.index.json noch manifest.json wurde im Archiv-Root gefunden.');
+    }
+
+    let name;
+    let mcVersion;
     let loaderType = 'vanilla';
-    if (deps['fabric-loader']) loaderType = 'fabric';
-    if (deps['quilt-loader']) loaderType = 'quilt';
-    if (deps.forge) loaderType = 'forge';
-    if (deps.neoforge) loaderType = 'neoforge';
-    const profile = profileService.saveProfile({
-      name: index.name || 'Imported Modpack',
+    let loaderVersion = '';
+    let packVersion = '';
+    let overrideFolder = 'overrides';
+    let modFiles = [];
+
+    if (isModrinth) {
+      const index = JSON.parse(fs.readFileSync(modrinthIndexPath, 'utf8'));
+      const deps = index.dependencies || {};
+      if (!deps.minecraft) throw new Error('Modrinth index is missing dependencies.minecraft.');
+      name = index.name || 'Imported Modrinth Modpack';
+      mcVersion = deps.minecraft;
+      loaderType = ['neoforge', 'forge', 'quilt', 'fabric'].find((type) => deps[`${type}-loader`] || deps[type]) || 'vanilla';
+      loaderVersion = deps[`${loaderType}-loader`] || deps[loaderType] || '';
+      packVersion = index.versionId || '';
+      modFiles = Array.isArray(index.files) ? index.files : [];
+    } else {
+      const manifest = JSON.parse(fs.readFileSync(curseForgeManifestPath, 'utf8'));
+      if (!manifest.minecraft?.version) throw new Error('CurseForge manifest is missing minecraft.version.');
+      name = manifest.name || 'Imported CurseForge Modpack';
+      mcVersion = manifest.minecraft.version;
+      packVersion = manifest.version || '';
+      ({ loaderType, loaderVersion } = getCurseForgeLoader(manifest));
+      overrideFolder = manifest.overrides || 'overrides';
+      if (typeof overrideFolder !== 'string' || !overrideFolder.trim()) throw new Error('CurseForge manifest has an invalid overrides directory.');
+      modFiles = Array.isArray(manifest.files) ? manifest.files : [];
+    }
+
+    sendModpackImportProgress(e.sender, 'instance', { name, mcVersion, loaderType, loaderVersion });
+    importedProfile = profileService.saveProfile({
+      name,
+      packVersion,
       mcVersion,
       loaderType,
-      loaderVersion: '',
+      loaderVersion,
       ram: 4,
+      isolate: true,
       created: Date.now(),
     });
-    const modsDir = profileService.getModsFolder(profile.id);
-    let downloaded = 0;
-    for (const file of index.files || []) {
-      const safePath = path.normalize(file.path || '').replace(/^(\.\.(\/|\\|$))+/, '').replace(/^[/\\]+/, '');
-      if (!safePath || safePath.includes('..')) continue;
-      const url = (file.downloads || [])[0];
-      if (!url) continue;
-      const dest = path.join(modsDir, path.basename(safePath));
-      try { await modrinthService.downloadFile(url, dest); downloaded++; } catch {}
+    const gameRoot = launchService.getGameRoot(importedProfile);
+    const modsDirectory = profileService.getModsFolder(importedProfile.id);
+
+    const downloadResult = isCurseForge
+      ? await downloadCurseForgeMods(modFiles, modsDirectory, e.sender)
+      : await downloadModrinthPackFiles(modFiles, gameRoot, modsDirectory, e.sender);
+
+    sendModpackImportProgress(e.sender, 'overrides');
+    const overridesPath = safeResolveInside(tempDirectory, overrideFolder);
+    if (!overridesPath) {
+      throw new Error('Modpack overrides directory points outside the archive.');
     }
-    const overrides = path.join(tmpDir, 'overrides');
-    if (fs.existsSync(overrides)) {
-      try { fs.cpSync(overrides, path.join(baseDataDir, 'game'), { recursive: true }); } catch {}
+    if (overridesPath && fs.existsSync(overridesPath)) {
+      copyOverridesTree(overridesPath, gameRoot, modsDirectory);
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    return { success: true, profile, downloaded };
-  } catch (err) { return { success: false, error: err.message }; }
+
+    sendModpackImportProgress(e.sender, 'complete', { current: downloadResult.downloaded, total: downloadResult.total });
+    return {
+      success: true,
+      profile: importedProfile,
+      downloaded: downloadResult.downloaded,
+      total: downloadResult.total,
+      manualDownloads: downloadResult.manualDownloads,
+      format: isCurseForge ? 'curseforge' : 'modrinth',
+    };
+  } catch (err) {
+    console.error('Modpack import failed:', err.message);
+    sendModpackImportProgress(e.sender, 'failed', { message: err.message });
+    if (importedProfile) {
+      try { profileService.deleteProfile(importedProfile.id, false); } catch {}
+      try { fs.rmSync(path.join(baseDataDir, 'instances', importedProfile.id), { recursive: true, force: true }); } catch {}
+    }
+    return { success: false, error: err.message || 'Modpack import failed' };
+  } finally {
+    if (tempDirectory) {
+      try { fs.rmSync(tempDirectory, { recursive: true, force: true }); } catch {}
+    }
+  }
 });
 
 // === Background update download ===

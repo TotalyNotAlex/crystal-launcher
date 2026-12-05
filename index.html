@@ -419,6 +419,17 @@
             </div>
 
             <div class="settings-group">
+              <h3 class="group-title" data-i18n="settings.curseforge_api">CurseForge Modpack Imports</h3>
+              <div class="toggle-desc" data-i18n="settings.curseforge_api_desc">An API key resolves mod filenames and download links. It is stored using Windows secure storage; CURSEFORGE_API_KEY can also be set as an environment variable.</div>
+              <div style="display:flex;gap:6px;margin-top:8px;align-items:center;">
+                <input type="password" id="input-curseforge-api-key" class="jvm-input" placeholder="CurseForge API key" data-i18n-placeholder="settings.curseforge_api_placeholder" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;">
+                <button class="btn btn-secondary" id="btn-save-curseforge-api-key" style="font-size:11px;padding:4px 10px;" data-i18n="settings.curseforge_api_save">Save key</button>
+                <button class="btn btn-secondary" id="btn-clear-curseforge-api-key" style="font-size:11px;padding:4px 10px;" data-i18n="settings.curseforge_api_clear">Clear</button>
+              </div>
+              <div id="curseforge-api-key-status" class="toggle-desc" style="margin-top:5px;"></div>
+            </div>
+
+            <div class="settings-group">
               <h3 class="group-title" data-i18n="settings.memory">Memory</h3>
               <div class="ram-group" id="ram-selector">
                 <button class="ram-btn" data-ram="2">2 GB</button>
@@ -627,6 +638,27 @@
         </div>
         <div class="modal-actions">
           <button class="btn btn-secondary" id="modal-mod-close" data-i18n="profiles.cancel">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="modal-import-progress" style="z-index:1500;">
+      <div class="modal modal-wide">
+        <h3 id="modpack-import-title" data-i18n="profiles.import_progress_title">Importing Modpack</h3>
+        <p id="modpack-import-status">Preparing import...</p>
+        <div class="progress active" id="modpack-import-progress">
+          <div class="progress-track">
+            <div class="progress-fill" id="modpack-import-progress-fill"></div>
+          </div>
+          <div class="progress-text" id="modpack-import-progress-count"></div>
+        </div>
+        <div id="modpack-import-manual-section" style="display:none;">
+          <p data-i18n="profiles.import_partial_desc">Some files need a manual download.</p>
+          <textarea id="modpack-import-manual-list" class="modal-input" rows="7" readonly spellcheck="false" style="width:100%;resize:vertical;font-size:11px;"></textarea>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="modpack-import-copy" style="display:none;" data-i18n="profiles.import_copy_links">Copy links</button>
+          <button class="btn btn-primary" id="modpack-import-close" style="display:none;" data-i18n="profiles.import_close">Close</button>
         </div>
       </div>
     </div>
